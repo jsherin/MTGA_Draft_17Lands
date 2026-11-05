@@ -8,12 +8,12 @@ import statistics
 import logging
 import math
 import numpy as np
-import re
 from typing import List, Dict, Any, Tuple
 from src.advisor.schema import Recommendation
 from src import constants
 from src.card_utils import get_functional_cmc
-from src.advisor.mana_base import count_fixing
+from src.advisor.mana_base import count_fixing, is_castable
+from src.mana_cost import assign_mana_colors, off_color_requirements
 from src.utils import normalize_color_string
 
 logger = logging.getLogger(__name__)
@@ -78,17 +78,20 @@ class DraftAdvisor:
         current_pick: int,
         current_pack: int = 1,
         cards_per_pick: int = 1,
+        number_of_players: int = 8,
     ) -> List[Recommendation]:
         if not pack_cards:
             return []
         safe_pick = max(1, min(self.TOTAL_PICKS, current_pick))
         pack_number = max(1, current_pack)
-        arch_pick = (safe_pick - 1) * max(1, cards_per_pick) + 1
+        # Express progress as cards removed, not passing rounds. In Pick-Two,
+        # pick 5 has removed eight cards, just like pick 9 in a normal draft.
+        effective_pick = (safe_pick - 1) * max(1, cards_per_pick) + 1
 
         on_color_pool = [
             c
             for c in self.pool
-            if all(col in self.main_colors for col in c.get("colors", []))
+            if is_castable(c, self.main_colors)
         ]
         needs_playables = len(on_color_pool) < 20 and pack_number == 3
 
@@ -129,11 +132,10 @@ class DraftAdvisor:
                     float(stats.get("gihwr", 0.0)),
                     float(stats.get("iwd", 0.0)),
                 )
-                card_colors = card.get("colors", [])
                 reasons = []
 
                 # --- STEP 1: Blended Base Score (With Bayesian Smoothing) ---
-                base_score = self._calculate_weighted_score(card, arch_pick)
+                base_score = self._calculate_weighted_score(card, effective_pick)
 
                 # --- STEP 2: Bomb Detection ---
                 z_score = (raw_gihwr - pack_mean) / pack_std
@@ -154,17 +156,13 @@ class DraftAdvisor:
                     reasons.append(
                         f"{word} in {self.main_archetype} ({arch_points:+.1f})"
                     )
-                is_on_lane = (
-                    all(c in self.main_colors for c in card_colors)
-                    if card_colors
-                    else True
-                )
+                is_on_lane = is_castable(card, self.main_colors)
                 if len(self.main_colors) >= 2 and is_on_lane:
                     base_score *= 1.3 if needs_playables else 1.1
 
                 # --- STEP 4: Castability (Pip-Sensitive Discipline & Premium Splashing) ---
                 cast_mult, cast_reason = self._calculate_castability_v5(
-                    card, pack_number, safe_pick, z_score
+                    card, pack_number, effective_pick, z_score
                 )
                 if cast_reason:
                     reasons.append(cast_reason)
@@ -179,7 +177,10 @@ class DraftAdvisor:
                 # --- STEP 6: Wheel chance (shown, not scored) ---
                 rank_in_pack = pack_ranks.get(name, 99)
                 wheel_pct = self._wheel_chance(
-                    card, safe_pick, rank_in_pack, pack_size=len(pack_cards)
+                    card, safe_pick, rank_in_pack,
+                    pack_size=len(pack_cards),
+                    cards_per_pick=cards_per_pick,
+                    number_of_players=number_of_players,
                 )
 
                 # === MASTER ALGORITHM ===
@@ -318,15 +319,15 @@ class DraftAdvisor:
 
                 is_off_color = False
                 if self.main_colors and colors:
-                    is_off_color = not all(col in self.main_colors for col in colors)
+                    is_off_color = not is_castable(c, self.main_colors)
 
                 if is_off_color and wr > (self.global_mean - self.global_std):
                     off_color_playables += 1
 
                 if wr > (self.global_mean + (1.5 * self.global_std)):
-                    for col in colors:
-                        if self.main_colors and col not in self.main_colors:
-                            splash_targets.add(col)
+                    if self.main_colors:
+                        for options in off_color_requirements(c, self.main_colors):
+                            splash_targets.update(options)
             except:
                 continue
         return {
@@ -418,28 +419,12 @@ class DraftAdvisor:
     def _calculate_castability_v5(
         self, card: Dict, pack: int, pick: int, z_score: float
     ) -> Tuple[float, str]:
-        mana_cost = card.get("mana_cost", "")
-        card_colors = card.get("colors", [])
         top_2_lane = self.main_colors[:2]
 
-        if mana_cost:
-            off_color_pips = 0
-            is_on_lane = True
-            pips = re.findall(r"\{(.*?)\}", mana_cost)
-            for pip in pips:
-                options = [c for c in pip.split("/") if c in "WUBRG"]
-                if not options:
-                    continue
-                if any(opt in top_2_lane for opt in options):
-                    continue
-                else:
-                    off_color_pips += 1
-                    is_on_lane = False
-        else:
-            is_on_lane = (
-                all(c in top_2_lane for c in card_colors) if card_colors else True
-            )
-            off_color_pips = 0 if is_on_lane else 1
+        off_color = off_color_requirements(card, top_2_lane)
+        is_on_lane = not off_color
+        # Without a printed cost the pip count is unknown; keep the one-pip guess.
+        off_color_pips = len(off_color) if card.get("mana_cost") else min(1, len(off_color))
 
         if pack == 1:
             if is_on_lane:
@@ -447,7 +432,7 @@ class DraftAdvisor:
             pressure = 1.0 - (max(0, ((pack - 1) * 15 + (pick - 1)) - 7) * 0.05)
             return (
                 (max(0.2, pressure - 0.2), "Off-Color Gold")
-                if len(card_colors) > 1 and off_color_pips > 0
+                if len(set(assign_mana_colors([card])[0])) > 1 and off_color_pips > 0
                 else (max(0.4, pressure), "Off-Color")
             )
 
@@ -459,11 +444,11 @@ class DraftAdvisor:
             ):
                 return 0.01, "Uncastable (Double Pip)"
 
-            splash_colors = [c for c in card_colors if c not in top_2_lane]
-            has_specific_fixing = (
-                all(self.fixing_map.get(c, 0) > 0 for c in splash_colors)
-                if splash_colors
-                else False
+            # AND across symbols, OR within each hybrid symbol. A payable
+            # hybrid elsewhere cannot excuse an unrelated solid off-color pip.
+            has_specific_fixing = all(
+                any(self.fixing_map.get(c, 0) > 0 for c in options)
+                for options in off_color
             )
 
             is_premium_removal = "removal" in card.get("tags", []) and z_score >= 1.0
@@ -495,8 +480,19 @@ class DraftAdvisor:
         return 1.0, ""
 
     def _wheel_chance(
-        self, card: Dict, pick: int, rank_in_pack: int, pack_size: int = None
+        self,
+        card: Dict,
+        pick: int,
+        rank_in_pack: int,
+        pack_size: int = None,
+        cards_per_pick: int = 1,
+        number_of_players: int = 8,
     ) -> float:
+        # These ALSA curves assume eight-player, one-card picks.
+        # Pick-Two/custom pods need a separately calibrated model; pack-return
+        # tracking still works, but don't display a misleading percentage.
+        if cards_per_pick != 1 or number_of_players != 8:
+            return 0.0
         # A pack comes back after 8 picks, so it needs 9+ cards now. Pick alone
         # isn't enough: 13- and 14-card packs can't wheel from picks 6 and 7.
         if pick >= 9 or (pack_size is not None and pack_size < 9):
